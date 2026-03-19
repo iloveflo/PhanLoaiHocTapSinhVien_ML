@@ -1,0 +1,842 @@
+================================================================================
+GIẢI THÍCH CHI TIẾT CODE: PHÂN LOẠI TÌNH TRẠNG HỌC TẬP SINH VIÊN
+Advanced Student Academic Status Classification
+================================================================================
+
+MỤC LỤC
+--------
+1. Tổng quan bài toán
+2. Các thư viện sử dụng
+3. Cấu hình và tham số
+4. Phần 1: Load dữ liệu
+5. Phần 2: Xử lý văn bản nâng cao
+6. Phần 3: Feature Engineering dữ liệu bảng
+7. Phần 4: Chuẩn bị dataset
+8. Phần 5: Ensemble Learning với Stacking
+9. Phần 6: Tối ưu hóa ngưỡng quyết định
+10. Phần 7: Huấn luyện cuối cùng
+11. Phần 8: Dictionary Override
+12. Phần 9: Lưu kết quả
+13. Sơ đồ luồng toàn bộ pipeline
+14. Những điểm cải tiến nổi bật
+
+================================================================================
+1. TỔNG QUAN BÀI TOÁN
+================================================================================
+
+Đây là bài toán phân loại đa lớp (multi-class classification) trên dữ liệu sinh viên.
+Mục tiêu: Dự đoán tình trạng học tập (Academic_Status) của sinh viên dựa trên:
+  - Thông tin cá nhân (tuổi, giới tính, địa chỉ...)
+  - Điểm danh các môn học
+  - Số môn trượt (Count_F)
+  - Nợ học phí (Tuition_Debt)
+  - Ghi chú của cố vấn học tập (Advisor_Notes)
+  - Bài luận cá nhân (Personal_Essay)
+
+3 nhãn đầu ra:
+  - 0: Normal (Bình thường)
+  - 1: Warning (Cảnh báo)
+  - 2: Dropout (Nguy cơ bỏ học)
+
+Mục tiêu hiệu suất: Macro F1 Score >= 0.88
+
+
+================================================================================
+2. CÁC THƯ VIỆN SỬ DỤNG
+================================================================================
+
+--- Xử lý dữ liệu ---
+  pandas       : Xử lý DataFrame (đọc CSV, tạo cột, nhóm dữ liệu)
+  numpy        : Tính toán ma trận và số học
+  re           : Biểu thức chính quy (regular expressions) để làm sạch văn bản
+  scipy.stats  : Tính skewness (độ lệch) và kurtosis (độ nhọn) của phân phối
+
+--- Machine Learning cơ bản ---
+  sklearn.model_selection    : StratifiedKFold (chia fold có cân bằng lớp),
+                               cross_val_predict (dự đoán OOF)
+  sklearn.feature_extraction : TfidfVectorizer (chuyển văn bản thành vector TF-IDF)
+  sklearn.preprocessing      : LabelEncoder, StandardScaler
+  sklearn.metrics            : f1_score, classification_report, confusion_matrix
+  sklearn.linear_model       : LogisticRegression, RidgeClassifier
+  sklearn.naive_bayes        : MultinomialNB (Naive Bayes cho văn bản)
+  sklearn.svm                : SVC
+  sklearn.ensemble           : VotingClassifier, RandomForestClassifier,
+                               ExtraTreesClassifier, HistGradientBoostingClassifier
+  sklearn.impute             : IterativeImputer (điền giá trị thiếu)
+
+--- Gradient Boosting chuyên dụng ---
+  LGBMClassifier   : LightGBM - cực nhanh, hiệu quả cao với dữ liệu bảng
+  XGBClassifier    : XGBoost - mạnh mẽ, kinh điển
+  CatBoostClassifier: CatBoost - tốt với dữ liệu có biến phân loại
+
+--- Tối ưu hóa ---
+  scipy.optimize.minimize : Thuật toán Nelder-Mead để tối ưu ngưỡng quyết định
+
+
+================================================================================
+3. CẤU HÌNH VÀ THAM SỐ (Configuration Flags)
+================================================================================
+
+Code sử dụng 6 cờ cấu hình để bật/tắt các tính năng nâng cao:
+
+USE_ADVANCED_TEXT_FEATURES = True
+    → Tạo thêm các đặc trưng từ văn bản như log(độ dài), số câu, từ khóa cụ thể.
+    → Khi True: thêm Note_Length_Log, Essay_Length_Log, Essay_Sentence_Count,
+      các cột Text_has_{keyword} cho từng từ khóa tiêu cực.
+
+USE_WINSORIZING = True
+    → Xử lý outlier trong điểm danh bằng cách "cắt" các giá trị nằm ngoài
+      khoảng [5th percentile, 95th percentile], thay vì loại bỏ chúng.
+    → Giúp mô hình không bị ảnh hưởng quá nhiều bởi giá trị bất thường.
+
+USE_ITERATIVE_IMPUTER = True
+    → Dùng IterativeImputer (thuật toán điền giá trị thiếu lặp đi lặp lại,
+      tương tự MICE - Multiple Imputation by Chained Equations) thay vì
+      SimpleImputer (điền bằng mean/median).
+    → Chính xác hơn nhưng chậm hơn.
+
+TUNE_CLASS_WEIGHTS = False
+    → Nếu True: tự động tìm tổ hợp class_weights tốt nhất bằng brute-force
+      trên tập cross-validation. Mặc định False để tiết kiệm thời gian.
+
+USE_DUAL_META_LEARNER = True
+    → Dùng 2 meta-learner (LogisticRegression + LightGBM) trong tầng stacking,
+      sau đó lấy trung bình dự đoán. Giúp stacking mạnh và ổn định hơn.
+
+USE_NELDER_MEAD_OPTIMIZATION = True
+    → Sau bước grid search ngưỡng, tiếp tục tinh chỉnh bằng thuật toán
+      Nelder-Mead (tối ưu hóa liên tục, không cần gradient).
+
+
+================================================================================
+4. PHẦN 1: LOAD DỮ LIỆU
+================================================================================
+
+train = pd.read_csv('train.csv')
+test  = pd.read_csv('test.csv')
+
+- Đọc file train.csv (có cột Academic_Status) và test.csv (không có nhãn).
+- Lưu lại Student_ID của tập test để ghép vào submission sau.
+- n_train = len(train): số dòng tập huấn luyện (dùng để tách lại sau khi ghép).
+
+df_all = pd.concat([train.drop('Academic_Status', axis=1), test], axis=0)
+    → Ghép train và test thành 1 DataFrame lớn để xử lý đồng nhất.
+    → Đây là kỹ thuật chuẩn trong Kaggle: tránh phải viết code xử lý 2 lần.
+    → Sẽ tách lại: df_all[:n_train] = train, df_all[n_train:] = test.
+
+
+================================================================================
+5. PHẦN 2: XỬ LÝ VĂN BẢN NÂNG CAO (Advanced Text Processing)
+================================================================================
+
+--- 5.1. Hàm làm sạch văn bản: clean_text_ultimate() ---
+
+Mục đích: Chuẩn hóa văn bản tiếng Việt (teen code, viết tắt, typo).
+
+Bước 1: Chuyển về chữ thường (lower case)
+Bước 2: Map từ viết tắt/teen code sang từ chuẩn
+    Ví dụ: 'k' → 'không', 'hoc' → 'học', 'rot' → 'rớt'
+    Từ điển teen_code_map rất đầy đủ, bao gồm:
+      - Đại từ: mk, mik, mh, t, m → mình/tôi
+      - Phủ định: k, ko, kg → không
+      - Động từ học thuật: hoc, thi, ktra → học, thi, kiểm tra
+      - Kết quả học tập: rot, roi → rớt; diem → điểm
+      - Cảm xúc: zui → vui, bùn → buồn, chan → chán
+Bước 3: Loại bỏ dấu câu và số
+Bước 4: Chuẩn hóa khoảng trắng
+
+--- 5.2. Tạo cột văn bản tổng hợp: Full_Text ---
+
+df_all['Full_Text'] = (
+    Advisor_Notes * 4 lần +    ← GHI CHÚ CỐ VẤN có trọng số 4x
+    Personal_Essay * 1 lần
+).apply(clean_text_ultimate)
+
+Lý do nhân 4 lần Advisor_Notes: Ghi chú của cố vấn thường chứa thông tin
+chuyên môn, trực tiếp và chính xác hơn về tình trạng học tập của sinh viên,
+nên được coi trọng hơn bài luận cá nhân.
+
+--- 5.3. Đặc trưng thống kê văn bản ---
+
+Note_Length        : Số ký tự trong Advisor_Notes
+Essay_Length       : Số ký tự trong Personal_Essay
+Note_Word_Count    : Số từ trong ghi chú
+Essay_Word_Count   : Số từ trong bài luận
+Total_Text_Length  : Tổng số ký tự
+Note_Essay_Ratio   : Tỉ lệ độ dài ghi chú / bài luận
+Total_Word_Count   : Tổng số từ
+Note_Word_Ratio    : Tỉ lệ từ ghi chú / tổng
+
+Nếu USE_ADVANCED_TEXT_FEATURES = True, thêm:
+  Note_Length_Log       : log(1 + Note_Length) - giảm độ lệch phân phối
+  Essay_Length_Log      : log(1 + Essay_Length)
+  Essay_Sentence_Count  : Số câu trong bài luận (đếm dấu .!?)
+  Note_Sentence_Count   : Số câu trong ghi chú
+  Text_has_{keyword}    : Binary (0/1) cho mỗi từ khóa tiêu cực:
+                          không, chán, mệt, buồn, lo lắng
+
+--- 5.4. Phân tích cảm xúc (Sentiment Analysis) ---
+
+Danh sách từ khóa tiêu cực (negative_keywords):
+  rớt, buồn, không, thấp, kém, yếu, vắng, nghỉ, bỏ, thiếu, muộn, trễ,
+  sa sút, tệ, xấu, dở, chán, mệt mỏi, lo lắng, áp lực, tuyệt vọng,
+  bất lực, lười, chủ quan, không tập trung, phân tán...
+
+Danh sách từ khóa tích cực (positive_keywords):
+  tốt, khá, giỏi, cao, chăm, siêng, cố gắng, nỗ lực, tích cực, xuất sắc,
+  tiến bộ, phát triển, năng động, nhiệt tình, thành công, đạt được,
+  hoàn thành, tuyệt vời, kiên trì, bền bỉ, tài năng...
+
+Các chỉ số cảm xúc:
+  Negative_Keywords = Đếm số từ khóa tiêu cực xuất hiện
+  Positive_Keywords = Đếm số từ khóa tích cực
+  Sentiment_Ratio   = Positive / (Negative + 1)   ← tỉ lệ tích cực/tiêu cực
+  Sentiment_Diff    = Positive - Negative          ← hiệu số
+  Sentiment_Score   = Positive - 2 * Negative     ← điểm có trọng số (tiêu cực nặng hơn)
+
+Từ khóa cảnh báo học thuật (warning_keywords):
+  cảnh báo, cẩn thận, chú ý, nguy cơ, rớt, yếu, kém, thiếu
+  → Warning_Keywords = đếm số từ khóa này
+
+Từ khóa khuyến khích (encouragement_keywords):
+  tiếp tục, cố gắng, duy trì, phát triển, thành công, tương lai
+  → Encouragement_Keywords = đếm số từ khóa này
+
+Text_Risk_Score = Warning_Keywords * 2 - Encouragement_Keywords
+  → Điểm rủi ro từ văn bản: càng cao → nguy cơ dropout càng cao.
+
+--- 5.5. TF-IDF Feature Extraction ---
+
+TF-IDF (Term Frequency - Inverse Document Frequency) là phương pháp chuyển
+văn bản thành vector số để mô hình machine learning có thể xử lý.
+  - TF (Term Frequency): Tần suất từ xuất hiện trong văn bản của 1 sinh viên.
+  - IDF (Inverse Document Frequency): Nghịch đảo tần suất từ xuất hiện
+    trong toàn bộ tập dữ liệu. Từ phổ biến sẽ có IDF thấp hơn.
+  - sublinear_tf=True: Dùng log(TF) thay vì TF thẳng để giảm ảnh hưởng
+    của từ lặp lại quá nhiều.
+
+3 Vectorizer được tạo:
+  tfidf_12: 4000 features, unigram + bigram (1-2 từ liên tiếp)
+    Ví dụ: "học tốt", "điểm cao", "bỏ thi"
+  tfidf_3:  2000 features, trigram (3 từ liên tiếp)
+    Ví dụ: "không chịu học", "kết quả rất tốt"
+  tfidf_char: 1000 features, character n-gram (3-5 ký tự)
+    Giúp bắt các từ viết sai chính tả hoặc biến thể
+
+Tổng: 7000 features văn bản sau khi ghép (hstack).
+
+--- 5.6. Text Meta-features (Đặc trưng meta từ văn bản) ---
+
+Kỹ thuật: Dùng cross_val_predict với 8-fold để tạo Out-Of-Fold (OOF)
+predictions, tránh data leakage (rò rỉ thông tin từ tập train vào tập val).
+
+3 mô hình văn bản:
+  1. LogisticRegression (C=0.2, solver='saga', class_weight='balanced')
+     → Hồi quy logistic đa lớp, ổn định với văn bản TF-IDF
+  2. MultinomialNB (alpha=0.02)
+     → Naive Bayes đa thức, rất nhanh, hoạt động tốt với TF-IDF dương
+  3. RidgeClassifier (alpha=0.8)
+     → Tương tự LR nhưng dùng decision_function, cần chuyển qua softmax
+
+Mỗi mô hình cho ra 3 xác suất (P(class=0), P(class=1), P(class=2)):
+  Text_LR_Prob_0, Text_LR_Prob_1, Text_LR_Prob_2
+  Text_NB_Prob_0, Text_NB_Prob_1, Text_NB_Prob_2
+  Text_Ridge_Prob_0, Text_Ridge_Prob_1, Text_Ridge_Prob_2
+
+Ensemble văn bản (trung bình có trọng số):
+  Text_Ensemble_Prob_i = 0.35 * LR + 0.35 * NB + 0.30 * Ridge
+
+Tất cả 12 giá trị này sẽ được thêm vào bảng đặc trưng chính như các cột số,
+giúp mô hình bảng "học" được thông tin từ văn bản một cách gián tiếp.
+
+
+================================================================================
+6. PHẦN 3: FEATURE ENGINEERING DỮ LIỆU BẢNG
+================================================================================
+
+--- 6.1. Đặc trưng từ Student_ID ---
+
+Enroll_Year       : Năm nhập học (trích từ ID)
+                    Ví dụ: "20210001" → 2021
+Years_In_School   : 2024 - Enroll_Year = số năm đã học
+Student_Number    : Số cuối trong ID
+Student_Number_Mod_10  : Số cuối % 10 (có thể phản ánh thứ tự xếp lớp)
+Student_Number_Mod_100 : Số cuối % 100
+
+--- 6.2. Xử lý điểm danh (Attendance) ---
+
+att_cols: Tất cả các cột có tên chứa 'Att_Subject' (ví dụ: Att_Subject_1,
+          Att_Subject_2, ..., Att_Subject_N)
+
+Tiền xử lý:
+  - Chuyển về số (pd.to_numeric)
+  - Thay -1.0 bằng NaN (giá trị sentinel)
+
+Xử lý outlier (USE_WINSORIZING = True):
+  - Với mỗi môn: cắt về khoảng [5th percentile, 95th percentile]
+  - Đồng thời tạo cột {col}_outlier = 1 nếu giá trị gốc nằm ngoài khoảng này
+  → Att_Outlier_Count = tổng số môn có giá trị ngoại lệ
+
+Thống kê cơ bản trên toàn bộ điểm danh:
+  Att_Mean_All   : Trung bình tất cả môn
+  Att_Median     : Trung vị
+  Att_Std        : Độ lệch chuẩn
+  Att_Min        : Điểm danh thấp nhất
+  Att_Max        : Điểm danh cao nhất
+  Att_Range      : Max - Min (biên độ dao động)
+  Att_CV         : Hệ số biến thiên = Std / Mean (chuẩn hóa độ biến động)
+
+Thống kê nâng cao:
+  Att_Skew       : Độ lệch phân phối (phân phối có đuôi trái/phải)
+  Att_Kurt       : Độ nhọn (distribution có đỉnh cao hay phẳng)
+  Att_Q1, Att_Q3 : Tứ phân vị 25%, 75%
+  Att_IQR        : Khoảng tứ phân = Q3 - Q1
+
+Đặc trưng ngưỡng (Threshold features):
+  Cho mỗi ngưỡng t trong [15, 20, 25, 30, 40, 50, 60, 70, 75, 80, 85, 90, 95]:
+    Att_Below_t      : Số môn có điểm danh < t
+    Att_Above_t      : Số môn có điểm danh >= t
+    Att_Ratio_Below_t: Tỉ lệ môn có điểm danh < t
+    Att_Ratio_Above_t: Tỉ lệ môn có điểm danh >= t
+
+  Ví dụ quan trọng:
+    Att_Below_80: Sinh viên có bao nhiêu môn dưới 80% điểm danh
+    Att_Below_70: Sinh viên có bao nhiêu môn dưới 70% (ngưỡng thường bị cấm thi)
+
+Đặc trưng đặc biệt:
+  Att_Zero_Count    : Số môn có điểm danh = 0 (nghỉ hoàn toàn)
+  Att_Perfect_Count : Số môn có điểm danh = 100 (chuyên cần tuyệt đối)
+  Att_Missing_Count : Số môn thiếu dữ liệu điểm danh
+  Att_Missing_Ratio : Tỉ lệ môn thiếu dữ liệu
+
+Pattern liên tiếp (Consecutive patterns):
+  Att_Consecutive_Low  : Chuỗi liên tiếp dài nhất có điểm danh < 70%
+    → Sinh viên nghỉ học nhiều tuần liên tiếp = dấu hiệu nguy hiểm
+  Att_Consecutive_High : Chuỗi liên tiếp dài nhất có điểm danh >= 80%
+    → Sinh viên chăm chỉ liên tiếp = dấu hiệu tốt
+
+Pattern thời gian (Temporal patterns):
+  Chia att_cols thành 4 phần (Q1, Q2, Q3, Q4 của năm học):
+    Att_Q1_Mean, Att_Q2_Mean, Att_Q3_Mean, Att_Q4_Mean
+
+  Chia thành 8 đoạn (segments):
+    Att_Seg1_Mean đến Att_Seg8_Mean
+    → Chi tiết hơn về biến động điểm danh theo thời gian
+
+  Xu hướng (Trends):
+    Att_Trend_Q2_Q1     : Q2_Mean - Q1_Mean (tăng/giảm từ quý 1 sang 2)
+    Att_Trend_Q3_Q2     : Q3_Mean - Q2_Mean
+    Att_Trend_Q4_Q3     : Q4_Mean - Q3_Mean
+    Att_Trend_Overall   : Q4_Mean - Q1_Mean (xu hướng tổng thể)
+    Att_Trend_H2_H1     : Nửa sau - Nửa trước (học kỳ 2 so với học kỳ 1)
+
+  Hệ số góc (Slope):
+    Att_Slope : Độ dốc đường hồi quy tuyến tính theo thời gian
+              (dương = cải thiện, âm = sa sút)
+    Att_Acceleration : Trend_Q4_Q3 - Trend_Q2_Q1 (đang tăng tốc hay giảm tốc)
+    Att_Volatility   : Std / Mean (độ biến động chuẩn hóa)
+
+  Hiệu suất gần đây:
+    Att_Recent_10_Mean : Trung bình 10 môn gần nhất (cuối năm học)
+    Att_Recent_5_Mean  : Trung bình 5 môn gần nhất
+    Att_Recent_3_Mean  : Trung bình 3 môn gần nhất
+    Att_Recent_Decline   : Mean_All - Recent_10_Mean (có đang giảm gần đây?)
+    Att_Recent_Decline_5 : Mean_All - Recent_5_Mean
+
+--- 6.3. Trình độ Tiếng Anh ---
+
+Hàm parse_english_enhanced() map chuỗi → số:
+  A1 → 1, A2 → 2, B1 → 3, B2 → 4, C1 → 5, C2 → 6
+  TOEIC → 3.5, IELTS → 5.5, TOEFL → 5
+  Không xác định → 0
+
+English_Score: Điểm số trình độ tiếng Anh dạng số liên tục.
+
+--- 6.4. Đặc trưng từ số môn trượt (Count_F) ---
+
+Has_F          : 1 nếu có ít nhất 1 môn F, 0 nếu không
+Count_F_Squared: Bình phương (nhấn mạnh giá trị cao)
+Count_F_Sqrt   : Căn bậc hai (giảm độ lệch)
+Count_F_Log1p  : log(1 + Count_F)
+Fail_Per_Year  : Count_F / Years_In_School (tốc độ trượt)
+Fail_Rate      : Count_F / tổng số môn
+Fail_Per_Subject: Count_F / số môn có dữ liệu
+
+Phân nhóm (Binning):
+  F_Bin_0    : Count_F = 0 (không trượt)
+  F_Bin_1    : Count_F = 1
+  F_Bin_2    : Count_F = 2
+  F_Bin_3_4  : Count_F trong [3,4]
+  F_Bin_5_7  : Count_F trong [5,7]
+  F_Bin_8plus: Count_F >= 8 (nguy hiểm nghiêm trọng)
+
+--- 6.5. Đặc trưng từ nợ học phí (Tuition_Debt) ---
+
+Has_Debt     : 1 nếu có nợ học phí
+Debt_Log     : log(1 + Tuition_Debt)
+Debt_Sqrt    : sqrt(Tuition_Debt)
+Debt_Squared : Tuition_Debt^2 (nhấn mạnh nợ cao)
+Debt_High    : 1 nếu nợ > trung vị
+Debt_VeryHigh: 1 nếu nợ > 75th percentile
+
+--- 6.6. Đặc trưng tương tác (Interaction Features) ---
+
+Tương tác 2 chiều (2-way interactions):
+  F_times_Att        : Count_F * Att_Mean_All
+    → Sinh viên nhiều F + ít điểm danh = rủi ro cao nhất
+  F_divide_Att       : Count_F / (Att_Mean_All + 1)
+  F_times_Trend      : Count_F * Att_Trend_Overall
+  F_times_Volatility : Count_F * Att_Volatility
+  F_times_Recent_Decline: Count_F * Att_Recent_Decline
+  F_times_Slope      : Count_F * Att_Slope
+
+  Debt_times_F       : Tuition_Debt * Count_F (kép nợ + trượt)
+  Debt_times_Att     : Tuition_Debt * (100 - Att_Mean_All)
+  Debt_divide_F      : Tuition_Debt / (Count_F + 1)
+  Debt_times_Decline : Tuition_Debt * Att_Recent_Decline
+
+Tương tác 3 chiều (3-way interactions):
+  Debt_F_Att  : Tuition_Debt * Count_F * (100 - Att_Mean_All) / 1e6
+  F_Att_Trend : Count_F * Att_Mean_All * Att_Trend_Overall
+  F_Att_Recent: Count_F * Att_Recent_Decline * Att_Recent_Decline_5
+
+Điểm rủi ro tổng hợp:
+  Risk_Score = Count_F * 3
+             + (100 - Att_Mean_All) / 7
+             + Tuition_Debt / 1e6
+             + Att_Recent_Decline / 4
+             + Att_Consecutive_Low * 0.7
+             - Att_Consecutive_High * 0.3
+  → Công thức thủ công kết hợp tất cả yếu tố rủi ro chính
+
+--- 6.7. Encoding biến phân loại ---
+
+Với mỗi cột phân loại (Gender, Hometown, Current_Address, Admission_Mode, Club_Member):
+  {col}_Encoded    : Label Encoding (chuyển thành số nguyên 0,1,2,...)
+  {col}_Freq       : Frequency Encoding (tần suất xuất hiện, thường hiệu quả hơn)
+  {col}_TargetEnc  : Target Encoding (mean của Academic_Status theo từng giá trị)
+                     (chỉ áp dụng cho các cột không phải Club_Member)
+
+Đặc trưng địa lý:
+  Away_From_Home : 1 nếu Hometown != Current_Address (sinh viên ở xa nhà)
+    → Sinh viên xa nhà thường chịu nhiều áp lực tâm lý hơn
+
+Đặc trưng Training Score:
+  Training_Score_High    : 1 nếu > trung vị
+  Training_Score_VeryHigh: 1 nếu > 75th percentile
+  Training_Score_Squared : Bình phương
+  Training_Score_Log     : log(1 + score)
+
+Đặc trưng tuổi:
+  Age_Squared          : Age^2
+  Age_Years_Interaction: Age * Years_In_School
+  Age_Debt_Interaction : Age * Has_Debt
+
+
+================================================================================
+7. PHẦN 4: CHUẨN BỊ DATASET
+================================================================================
+
+Loại bỏ các cột không dùng (drop_cols):
+  - Student_ID, Advisor_Notes, Personal_Essay, Full_Text, English_Level
+    → Đã được xử lý và chuyển thành các cột số
+  - Các cột att_cols gốc (đã tạo đặc trưng thống kê từ chúng)
+  - Các cột phân loại gốc (đã được encode)
+  - Các cột {col}_outlier (loại bỏ để giảm chiều)
+
+Tách lại:
+  X_final      : n_train dòng đầu = tập train
+  y_final      : Nhãn Academic_Status của tập train
+  X_test_final : Các dòng còn lại = tập test
+
+Điền giá trị thiếu (Imputation):
+  USE_ITERATIVE_IMPUTER = True:
+    IterativeImputer: Mỗi cột NaN được dự đoán bằng hồi quy từ các cột khác.
+    Lặp 10 vòng (max_iter=10) để hội tụ.
+    Chính xác hơn nhưng tốn RAM và thời gian.
+
+  USE_ITERATIVE_IMPUTER = False:
+    SimpleImputer(strategy='mean'): Điền bằng mean của cột. Nhanh hơn.
+
+Lưu ý quan trọng: fit() chỉ trên X_final (train), transform() trên cả train và test.
+→ Tránh data leakage từ test sang train.
+
+
+================================================================================
+8. PHẦN 5: ENSEMBLE LEARNING VỚI STACKING
+================================================================================
+
+--- 8.1. Class Weights (Trọng số lớp) ---
+
+class_weights = {0: 1.0, 1: 3.5, 2: 8.0}
+
+Lý do: Dữ liệu mất cân bằng (imbalanced classes).
+  - Lớp 0 (Normal) chiếm đa số → trọng số 1.0 (bình thường)
+  - Lớp 1 (Warning) chiếm ít hơn → trọng số 3.5
+  - Lớp 2 (Dropout) chiếm rất ít → trọng số 8.0 (quan trọng nhất)
+
+sample_weights: Mỗi dòng train được nhân với trọng số tương ứng với nhãn.
+Truyền vào fit() của mô hình để mô hình chú ý hơn vào lớp thiểu số.
+
+TUNE_CLASS_WEIGHTS = True:
+  Thử 5 tổ hợp weights khác nhau trên 5-fold CV với LGBM đơn giản.
+  Chọn tổ hợp có F1 macro cao nhất.
+
+--- 8.2. Các mô hình tầng 1 (Level-1 Base Models) ---
+
+9 mô hình được dùng, mỗi mô hình với 2 biến thể (tham số khác nhau):
+
+1. LightGBM (lgbm):
+   n_estimators=1500, learning_rate=0.015, num_leaves=45
+   colsample_bytree=0.5, subsample=0.75, min_child_samples=12
+   reg_alpha=0.05, reg_lambda=0.05, max_depth=10, path_smooth=0.5
+   → Cây quyết định gradient boosting cực nhanh với leaf-wise growth
+
+2. LightGBM 2 (lgbm2):
+   Tham số khác một chút (learning_rate=0.018, num_leaves=50, random_state=123)
+   → Diversity (đa dạng hóa ensemble)
+
+3. XGBoost (xgb):
+   n_estimators=1500, learning_rate=0.015, max_depth=9
+   colsample_bytree=0.5, subsample=0.75, gamma=0.05
+   → Gradient boosting cổ điển, rất mạnh
+
+4. XGBoost 2 (xgb2):
+   Tham số khác: max_depth=8, learning_rate=0.018, random_state=123
+
+5. CatBoost (catboost):
+   iterations=1500, learning_rate=0.015, depth=9, l2_leaf_reg=2
+   → Xử lý tốt biến phân loại, ít cần tuning
+
+6. CatBoost 2 (catboost2):
+   depth=8, l2_leaf_reg=3, random_seed=123
+
+7. Random Forest (rf):
+   n_estimators=1000, max_depth=24, max_features='sqrt'
+   class_weight=class_weights
+   → Bagging ensemble của cây quyết định, ít overfitting
+
+8. Extra Trees (et):
+   Tương tự Random Forest nhưng ngưỡng cắt ngẫu nhiên hoàn toàn (extra randomness)
+   → Diversity cao hơn RF
+
+9. HistGradientBoosting (hgb):
+   max_iter=500, learning_rate=0.05, max_depth=7, max_leaf_nodes=40
+   → Phiên bản sklearn của LightGBM, nhanh hơn GBM thường
+
+VotingClassifier: Kết hợp 9 mô hình với soft voting (trung bình xác suất)
+  Trọng số: lgbm=2.0, lgbm2=1.8, xgb=2.0, xgb2=1.8,
+            catboost=1.9, catboost2=1.7, rf=0.8, et=0.8, hgb=1.2
+  → LGBM và XGBoost được tin tưởng nhất (weight cao nhất)
+  → RF và ET ít được tin tưởng hơn nhưng đóng góp diversity
+
+--- 8.3. Cross-Validation (5-fold Stratified) ---
+
+StratifiedKFold(n_splits=5, shuffle=True, random_state=42):
+  - Chia 5 fold, mỗi fold đảm bảo tỉ lệ 3 lớp giống nhau (stratified)
+  - Shuffle trộn ngẫu nhiên trước khi chia
+
+Với mỗi fold:
+  1. Fit VotingClassifier trên 4 fold (training set)
+  2. Predict trên 1 fold còn lại (validation set) → OOF predictions
+  3. Lưu oof_preds[val_idx] = xác suất dự đoán OOF
+  4. Lưu oof_individual[name][val_idx] cho từng mô hình riêng lẻ
+  5. Tính F1 macro score cho fold này
+
+OOF (Out-Of-Fold) predictions: Dự đoán trên tập validation,
+không bị data leakage. Dùng làm input cho meta-learner.
+
+--- 8.4. Meta-Learner (Level-2 Stacking) ---
+
+meta_features_train: Ghép OOF predictions của 9 mô hình
+  Shape: (n_train, 9 models * 3 classes) = (n_train, 27)
+
+Meta-learner 1: LogisticRegression
+  C=0.1 (regularization mạnh), class_weight='balanced', solver='saga'
+  → Học cách kết hợp tối ưu dự đoán từ 9 mô hình cơ bản
+
+Meta-learner 2 (USE_DUAL_META_LEARNER=True): LightGBM nhỏ
+  n_estimators=300, learning_rate=0.05, num_leaves=20
+  → Phi tuyến, bắt được tương tác phức tạp giữa các mô hình
+
+Cả 2 meta-learner cũng được train bằng 5-fold CV để lấy OOF.
+
+Kết hợp:
+  meta_oof_combined = 0.5 * meta_oof_LR + 0.5 * meta_oof_LightGBM
+  oof_preds_blended = 0.3 * meta_oof_combined + 0.7 * oof_preds_voting
+    → 30% tin vào stacking, 70% tin vào voting ensemble
+
+
+================================================================================
+9. PHẦN 6: TỐI ƯU HÓA NGƯỠNG QUYẾT ĐỊNH (Threshold Optimization)
+================================================================================
+
+Vấn đề: Với phân loại đa lớp, thay vì argmax(probabilities) thông thường,
+ta có thể tùy chỉnh ngưỡng để ưu tiên một lớp cụ thể.
+
+Logic quyết định tùy chỉnh:
+  if P(class=2) >= T2:  → Dự đoán là Dropout (2)
+  elif P(class=1) >= T1: → Dự đoán là Warning (1)
+  else:                  → Dự đoán là Normal (0)
+
+Mục tiêu: Tìm T2 và T1 tối đa hóa F1 macro trên OOF predictions.
+
+Bước 1: Coarse Grid Search (bước lớn = 0.02)
+  Thử tất cả tổ hợp T2, T1 trong [0.1, 0.6) với bước 0.02
+  → ~625 tổ hợp, nhanh
+
+Bước 2: Fine Grid Search (bước nhỏ = 0.002)
+  Sau khi có kết quả thô tốt nhất (best_t2, best_t1),
+  tìm kiếm trong vùng ±0.04 quanh đó với bước 0.002
+  → Độ chính xác cao hơn 10x
+
+Bước 3: Nelder-Mead Optimization (USE_NELDER_MEAD_OPTIMIZATION=True)
+  Thuật toán tối ưu hóa simplex không cần gradient.
+  Bắt đầu từ kết quả grid search tốt nhất.
+  Tiếp tục tinh chỉnh đến khi hội tụ (xatol=1e-4, fatol=1e-5).
+  → Tìm được ngưỡng tối ưu nhất, không bị ràng buộc bởi bước grid
+
+Vectorized prediction (tối ưu hóa tốc độ):
+  mask2 = oof_preds_blended[:, 2] >= t2     → numpy boolean array
+  mask1 = (~mask2) & (preds[:, 1] >= t1)   → không cần vòng lặp
+  → Nhanh hơn nhiều so với list comprehension
+
+
+================================================================================
+10. PHẦN 7: HUẤN LUYỆN CUỐI CÙNG (Final Training)
+================================================================================
+
+Sau khi tìm được ngưỡng tối ưu:
+  1. Fit VotingClassifier trên toàn bộ X_final (không chia fold)
+     → Sử dụng 100% dữ liệu train
+
+  2. Lấy dự đoán từng mô hình trên X_test_final
+     test_individual = {name: model.predict_proba(X_test_final)}
+
+  3. Tạo test_probs_voting bằng weighted average (cùng trọng số như voting)
+
+  4. Tạo meta_features_test = ghép predictions của 9 mô hình
+     (Shape: n_test × 27)
+
+  5. Fit meta-learner trên toàn bộ meta_features_train
+     Predict test_probs_meta từ meta_features_test
+
+  6. Blend: test_probs = 0.3 * meta + 0.7 * voting
+
+  7. Áp dụng ngưỡng tối ưu:
+     test_predictions = [2 if p[2]>=T2 else 1 if p[1]>=T1 else 0
+                         for p in test_probs]
+
+
+================================================================================
+11. PHẦN 8: DICTIONARY OVERRIDE (Ghi đè bằng từ điển)
+================================================================================
+
+Ý tưởng: Nếu tập train có nhiều mẫu với cùng Advisor_Notes và tất cả đều
+có cùng nhãn → ta có thể dùng như một "từ điển" để ghi đè dự đoán của mô hình.
+
+Bước 1: Làm sạch Advisor_Notes (chuyển thường, trim)
+Bước 2: Phát hiện ghi chú mâu thuẫn:
+  - duplicates = group by Clean_Note, đếm số unique nhãn
+  - conflicting_notes: những ghi chú có nhiều hơn 1 nhãn khác nhau
+  - Loại bỏ khỏi từ điển để tránh nhầm lẫn
+
+Bước 3: Chia 3 mức confidence:
+  dict_high_conf : Ghi chú xuất hiện >= 3 lần, cùng nhãn (đáng tin cậy cao)
+  dict_med_conf  : Ghi chú xuất hiện 2 lần, cùng nhãn (đáng tin cậy trung bình)
+  dict_low_conf  : Ghi chú xuất hiện 1 lần (đáng tin cậy thấp)
+
+Bước 4: Áp dụng ghi đè (3 mức):
+  High confidence (Count >= 3):
+    → Ghi đè vô điều kiện (luôn tin từ điển hơn mô hình)
+  Medium confidence (Count = 2):
+    → Ghi đè CHỈ KHI model_confidence < 0.65
+    (mô hình không chắc chắn mới nhường từ điển)
+  Low confidence (Count = 1):
+    → Ghi đè CHỈ KHI model_confidence < 0.45
+    (chỉ ghi đè khi mô hình rất không chắc)
+
+model_confidence = xác suất dự đoán cho lớp được chọn:
+  test_probs[idx][current_pred]
+
+Ý nghĩa: Kết hợp "học máy" với "tra cứu trực tiếp" - khi có bằng chứng
+lịch sử rõ ràng, ta tin vào lịch sử hơn là mô hình.
+
+
+================================================================================
+12. PHẦN 9: LƯU KẾT QUẢ
+================================================================================
+
+submission = DataFrame:
+  Student_ID      : ID sinh viên (từ test_ids)
+  Academic_Status : Nhãn dự đoán (0, 1 hoặc 2)
+
+submission.to_csv('submission.csv', index=False)
+
+Kết quả in ra:
+  - Phân phối dự đoán (số lượng từng lớp)
+  - CV F1 Score (ước tính trên tập cross-validation)
+  - Kỳ vọng Kaggle: 0.880-0.890+ Macro F1
+
+
+================================================================================
+13. SƠ ĐỒ LUỒNG TOÀN BỘ PIPELINE
+================================================================================
+
+[Load Data]
+     │
+     ▼
+[Ghép train + test = df_all]
+     │
+     ▼
+[Xử lý văn bản]
+  - clean_text_ultimate()
+  - TF-IDF (4000 + 2000 + 1000 features)
+  - Text meta-features từ LR, NB, Ridge (9 columns)
+  - Sentiment analysis (5 columns)
+  - Text statistics (6+ columns)
+     │
+     ▼
+[Feature Engineering bảng]
+  - Student ID features
+  - Attendance features (200+ columns)
+  - English level
+  - Failure features (Count_F transformations)
+  - Debt features
+  - Interaction features
+  - Categorical encoding
+     │
+     ▼
+[Chuẩn bị dataset]
+  - Drop columns không cần
+  - IterativeImputer
+     │
+     ▼
+[Level-1: 9 Base Models]
+  LGBM + LGBM2 + XGB + XGB2 + CatBoost + CatBoost2 + RF + ET + HGB
+  ↓ 5-fold CV → OOF predictions (n_train × 3)
+  ↓ VotingClassifier (soft, weighted)
+     │
+     ▼
+[Level-2: Meta-Learner Stacking]
+  Input: OOF predictions của 9 models (n_train × 27)
+  Models: LogisticRegression + LightGBM
+  Output: Stacking OOF predictions
+  Blend: 30% stacking + 70% voting
+     │
+     ▼
+[Threshold Optimization]
+  Coarse Grid (step=0.02) → Fine Grid (step=0.002) → Nelder-Mead
+  Tìm T2, T1 tốt nhất để maximize F1 macro
+     │
+     ▼
+[Final Training]
+  Fit trên 100% train data
+  Predict trên test
+  Áp dụng ngưỡng tối ưu
+     │
+     ▼
+[Dictionary Override]
+  Ghi đè dựa trên lịch sử Advisor_Notes với 3 mức confidence
+     │
+     ▼
+[submission.csv]
+
+
+================================================================================
+14. NHỮNG ĐIỂM CẢI TIẾN NỔI BẬT SO VỚI BASELINE
+================================================================================
+
+1. TRỌNG SỐ VĂN BẢN 4x (vs 3x trước đó)
+   Advisor_Notes được nhân 4 lần thay vì 3 lần khi tạo Full_Text.
+   Lý do: Thực nghiệm cho thấy ghi chú cố vấn quan trọng hơn bài luận.
+
+2. 7000 TF-IDF FEATURES (vs 5300 trước đó)
+   Tăng từ 5300 lên 7000: thêm trigram (3 từ) và char n-gram.
+   Bắt được pattern phức tạp hơn trong văn bản.
+
+3. TỪ ĐIỂN TEEN CODE MỞ RỘNG
+   Bổ sung nhiều từ viết tắt, teen code, lỗi đánh máy phổ biến hơn.
+
+4. SENTIMENT ANALYSIS 5 CHỈ SỐ
+   Negative_Keywords, Positive_Keywords, Sentiment_Ratio,
+   Sentiment_Diff, Sentiment_Score (vs ít hơn trước)
+
+5. CLASS WEIGHTS CẢI TIẾN (1.0, 3.5, 8.0)
+   Tăng trọng số cho class Dropout từ 7.0 lên 8.0.
+   Giúp mô hình nhận diện tốt hơn sinh viên có nguy cơ bỏ học.
+
+6. 12 NGƯỠNG ĐIỂM DANH (vs 11 trước đó)
+   Thêm ngưỡng 95% để phát hiện sinh viên gần hoàn hảo.
+
+7. OUTLIER DETECTION VÀ WINSORIZING
+   Xử lý giá trị ngoại lệ trong điểm danh một cách có hệ thống.
+   Tạo đặc trưng Att_Outlier_Count để mô hình biết về bất thường.
+
+8. CONSECUTIVE HIGH STREAK
+   Đặc trưng mới: Att_Consecutive_High (chuỗi điểm danh cao liên tiếp)
+   vs chỉ có Att_Consecutive_Low trước đây.
+
+9. GRID SEARCH CỰC TINH (0.002 bước)
+   Coarse-to-Fine strategy: bước thô 0.02 → bước tinh 0.002.
+   Tốt hơn 10x về độ chính xác ngưỡng.
+
+10. HYBRID DICTIONARY OVERRIDE VỚI 3 MỨC CONFIDENCE
+    High: ghi đè vô điều kiện
+    Med: ghi đè khi model < 65% confidence
+    Low: ghi đè khi model < 45% confidence
+    (vs chỉ 2 mức trước đây)
+
+11. TƯƠNG TÁC 3 CHIỀU (3-way interactions)
+    Debt_F_Att, F_Att_Trend, F_Att_Recent
+    Bắt được mối quan hệ phức tạp giữa 3 yếu tố cùng lúc.
+
+12. DUAL META-LEARNER
+    Dùng cả LR + LightGBM trong tầng stacking.
+    Kết hợp ưu điểm của mô hình tuyến tính và phi tuyến.
+
+13. NELDER-MEAD OPTIMIZATION
+    Tinh chỉnh ngưỡng liên tục sau grid search.
+    Đảm bảo ngưỡng thực sự tối ưu cục bộ.
+
+14. ITERATIVE IMPUTER
+    Điền giá trị thiếu thông minh hơn SimpleImputer.
+    Sử dụng mối quan hệ giữa các biến để điền chính xác hơn.
+
+15. TRAINING SCORE TRANSFORMATIONS
+    Thêm Training_Score_Squared, Training_Score_Log
+    để mô hình có thể bắt được quan hệ phi tuyến.
+
+
+================================================================================
+GHI CHÚ KỸ THUẬT QUAN TRỌNG
+================================================================================
+
+1. DATA LEAKAGE PREVENTION (Tránh rò rỉ dữ liệu):
+   - Imputer: fit() chỉ trên train, transform() trên cả train và test
+   - Text meta-features: dùng cross_val_predict (OOF) thay vì predict thông thường
+   - Target encoding: chỉ dùng nhãn từ tập train
+
+2. STRATIFIED K-FOLD:
+   Đảm bảo mỗi fold có tỉ lệ 3 lớp giống nhau.
+   Quan trọng khi dữ liệu mất cân bằng.
+
+3. OOF PREDICTIONS:
+   Out-Of-Fold = dự đoán cho mỗi mẫu khi nó ở trong tập validation.
+   Không bị data leakage, phản ánh chính xác hiệu năng thực tế.
+
+4. SOFTMAX CHO RIDGE:
+   RidgeClassifier trả về decision_function, không phải xác suất.
+   Cần áp dụng softmax để chuyển về xác suất [0,1] và tổng = 1.
+
+5. SCIPY.SPARSE HSTACK:
+   TF-IDF matrices là sparse (thưa thớt).
+   hstack() ghép chúng theo chiều ngang mà không cần dense (tiết kiệm RAM).
+
+6. VECTORIZED OPERATIONS:
+   Dùng numpy boolean masking thay vì for loop trong threshold search.
+   Nhanh hơn hàng trăm lần với dữ liệu lớn.
+
+================================================================================
+KẾT THÚC TÀI LIỆU
+================================================================================
